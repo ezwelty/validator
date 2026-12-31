@@ -133,6 +133,15 @@ def _test_params(fn: Callable, params: Dict[str, Any] = None) -> Dict[str, Any]:
     return params
 
 
+def _check_options(method: Callable) -> Dict[str, Parameter]:
+    """Map Check attributes to their keyword-only constructor parameters."""
+    return {
+        param.name.rstrip('_'): param
+        for param in inspect.signature(method).parameters.values()
+        if param.kind == param.KEYWORD_ONLY
+    }
+
+
 def _generate_method(
     fn: Callable,
     inputs: Dict[str, Target] = None,
@@ -152,6 +161,7 @@ def _generate_method(
             for param in list(inspect.signature(method).parameters.values())[1:]
             if param.kind == param.POSITIONAL_OR_KEYWORD
         ]
+        options = _check_options(method)
         static = {
             'fn': fn,
             'name': method.__name__,
@@ -168,7 +178,8 @@ def _generate_method(
                 required_list = filter_kwargs(required, **params)
             else:
                 required_list = required
-            return cls(**static, required=required_list, params=params, **kwargs)
+            attrs = {key: kwargs[param.name] for key, param in options.items()}
+            return cls(**static, required=required_list, params=params, **attrs)
 
         return wrapped
 
@@ -518,9 +529,9 @@ class Check:
             raise ValueError(f'Check {self.name} is not registered')
         method = getattr(self.__class__, self.name)
         defaults = {
-            param.name: param.default
-            for param in inspect.signature(method).parameters.values()
-            if param.kind == param.KEYWORD_ONLY and param.default is not inspect._empty
+            key: param.default
+            for key, param in _check_options(method).items()
+            if param.default is not inspect._empty
         }
         result = {'name': self.name}
         if self.params:
@@ -555,7 +566,13 @@ class Check:
         params = params or {}
         if not hasattr(cls, name):
             raise ValueError(f'Check {name} is not registered')
-        return getattr(cls, name)(**params, **kwargs)
+        method = getattr(cls, name)
+        options = _check_options(method)
+        kwargs = {
+            options[key].name if key in options else key: value
+            for key, value in kwargs.items()
+        }
+        return method(**params, **kwargs)
 
 
 class Result:
@@ -717,6 +734,10 @@ def register_check(
     """
     Register a function as a :class:`Check` method.
 
+    Function arguments keep their names. If one is named ``message`` or ``tag``,
+    the corresponding check option gains trailing underscores until its name
+    is unique (e.g. ``Check.matches(message='x', message_='Expected x')``).
+
     Parameters
     ----------
     fn
@@ -753,21 +774,25 @@ def register_check(
         if hasattr(Check, method_name):
             raise ValueError(f'{Check.__name__}.{method_name} already exists')
 
-        # Build parameters of constructor
-        parameters = []
-        # reserved = []
-        # Add cls as first argument
-        parameters.append(Parameter('cls', kind=Parameter.POSITIONAL_OR_KEYWORD))
-        # Add keyword-only function arguments as positional-or-keyword arguments
-        for param in inspect.signature(fn).parameters.values():
+        fn_params = inspect.signature(fn).parameters
+
+        def unused(key: str) -> str:
+            while key in fn_params:
+                key += '_'
+            return key
+
+        # Keep the function parameters positional and the check options keyword-only.
+        parameters = [Parameter(unused('cls'), kind=Parameter.POSITIONAL_OR_KEYWORD)]
+        for param in fn_params.values():
             if param.kind == Parameter.KEYWORD_ONLY:
                 parameters.append(param.replace(kind=Parameter.POSITIONAL_OR_KEYWORD))
-                # reserved.append(param.name)
-        # Add customizable Check parameters as keyword-only arguments
         for key, dtype, default in [('message', str, message), ('tag', Any, tag)]:
             parameters.append(
                 Parameter(
-                    key, default=default, annotation=dtype, kind=Parameter.KEYWORD_ONLY
+                    unused(key),
+                    default=default,
+                    annotation=dtype,
+                    kind=Parameter.KEYWORD_ONLY,
                 )
             )
 
