@@ -718,11 +718,46 @@ class Report:
         dicts = [result._to_dict() for result in self.results]
         df = pd.DataFrame(dicts)
         if explode:
-            df = df.explode('table').explode('column')
-            mask = df['value'].isnull() & df['row'].notnull()
-            df = pd.concat(
-                [df[~mask].explode(['row', 'value']), df[mask].explode('row')]
+            has_row = df['row'].notnull()
+            has_list_msg = df['message'].map(lambda m: isinstance(m, list))
+            is_table_list = (
+                ~has_row
+                & has_list_msg
+                & df['table'].map(lambda t: isinstance(t, list))
             )
+            is_col_list = (
+                ~has_row
+                & has_list_msg
+                & ~is_table_list
+                & df['column'].map(lambda c: isinstance(c, list))
+            )
+            parts = []
+            if is_table_list.any():
+                parts.append(
+                    df[is_table_list].explode(['table', 'message']).explode('column')
+                )
+            if is_col_list.any():
+                parts.append(
+                    df[is_col_list].explode(['column', 'message']).explode('table')
+                )
+            rest = df[~(is_table_list | is_col_list)].explode('table').explode('column')
+            rest_has_row = rest['row'].notnull()
+            rest_has_value = rest['value'].notnull()
+            rest_has_list_msg = rest['message'].map(lambda m: isinstance(m, list))
+            parts.append(rest[~rest_has_row])
+            mask_rv_m = rest_has_row & rest_has_value & rest_has_list_msg
+            mask_rv = rest_has_row & rest_has_value & ~rest_has_list_msg
+            mask_r_m = rest_has_row & ~rest_has_value & rest_has_list_msg
+            mask_r = rest_has_row & ~rest_has_value & ~rest_has_list_msg
+            if mask_rv_m.any():
+                parts.append(rest[mask_rv_m].explode(['row', 'value', 'message']))
+            if mask_rv.any():
+                parts.append(rest[mask_rv].explode(['row', 'value']))
+            if mask_r_m.any():
+                parts.append(rest[mask_r_m].explode(['row', 'message']))
+            if mask_r.any():
+                parts.append(rest[mask_r].explode('row'))
+            df = pd.concat(parts)
             df.sort_index(inplace=True)
         return df
 

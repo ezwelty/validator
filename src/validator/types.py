@@ -26,7 +26,11 @@ Data = Union[ColumnData, TableData, TablesData]
 ParentData = Union[TableData, TablesData]
 
 Axis = Literal['row', 'column', 'table']
-Valid = Union[Optional[bool], Dict[Hashable, Optional[bool]], pd.Series]
+Valid = Union[
+    Optional[Union[bool, str]],
+    Dict[Hashable, Optional[Union[bool, str]]],
+    pd.Series,
+]
 
 
 class CheckFunction(Protocol):
