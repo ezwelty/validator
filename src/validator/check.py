@@ -175,6 +175,64 @@ def _generate_method(
     return wrapper
 
 
+def _coerce_string_series(series: pd.Series) -> Tuple[pd.Series, pd.Series]:
+    """Convert a Series containing strings into boolean validity and message Series."""
+    flags = []
+    messages = []
+    for item in series:
+        if pd.api.types.is_bool(item):
+            flags.append(bool(item))
+            messages.append(None)
+        elif isinstance(item, str):
+            if item == '':
+                flags.append(True)
+                messages.append(None)
+            else:
+                flags.append(False)
+                messages.append(item)
+        elif (
+            item is None
+            or item is pd.NA
+            or (isinstance(item, float) and pd.isna(item))
+        ):
+            flags.append(pd.NA)
+            messages.append(None)
+        else:
+            raise TypeError(f'Unsupported test result value: {item!r}')
+    valid_series = pd.Series(flags, index=series.index, dtype='boolean')
+    message_series = pd.Series(messages, index=series.index, dtype='object')
+    return valid_series, message_series
+
+
+def _coerce_test_result(
+    valid: Any,
+) -> Tuple[Optional[Union[bool, pd.Series]], Optional[Union[str, pd.Series]]]:
+    """Normalize a check's test return value into (valid, message)."""
+    message = None
+    if valid is None or isinstance(valid, bool):
+        return valid, message
+    if isinstance(valid, str):
+        if valid == '':
+            return True, None
+        return False, valid
+    try:
+        if isinstance(valid, dict):
+            has_str = any(isinstance(v, str) for v in valid.values())
+            if has_str:
+                return _coerce_string_series(pd.Series(valid, dtype='object'))
+            return pd.Series(valid, dtype='boolean'), None
+        if isinstance(valid, pd.Series):
+            if pd.api.types.is_bool_dtype(valid):
+                return valid, None
+            has_str = any(isinstance(v, str) for v in valid)
+            if has_str:
+                return _coerce_string_series(valid)
+            return valid.astype('boolean', copy=False), None
+        raise TypeError()
+    except TypeError:
+        raise ValueError('Test result cannot be cast to a boolean pandas.Series')
+
+
 class Check:
     """
     Tests and transforms tabular data.
@@ -484,19 +542,7 @@ class Check:
         else:
             valid, output = None, result
         # Process test result
-        if valid is not None and not isinstance(valid, bool):
-            try:
-                if isinstance(valid, dict):
-                    valid = pd.Series(valid, dtype='boolean')
-                elif isinstance(valid, pd.Series):
-                    if not pd.api.types.is_bool_dtype(valid):
-                        valid = valid.astype('boolean', copy=False)
-                else:
-                    raise TypeError()
-            except TypeError:
-                raise ValueError(
-                    'Test result cannot be cast to a boolean pandas.Series'
-                )
+        valid, message = _coerce_test_result(valid)
         return Result(
             self,
             target=target,
@@ -504,6 +550,7 @@ class Check:
             input=input,
             output=output,
             time=timer.elapsed,
+            message=message,
         )
 
     def serialize(self) -> Dict[str, Any]:
@@ -581,6 +628,9 @@ class Result:
         Required data found to be missing.
     time
         Execution time.
+    message
+        Optional custom message (`str`) or per-element messages (`pd.Series`)
+        returned directly by `check.fn`.
     """
 
     def __init__(
@@ -593,6 +643,7 @@ class Result:
         error: Exception = None,
         missing: List[Target] = None,
         time: datetime.timedelta = None,
+        message: Union[str, pd.Series] = None,
     ) -> None:
         self.check = check
         self.target = target
@@ -602,6 +653,7 @@ class Result:
         self.error = error
         self.missing = missing
         self.time = time
+        self._message = message
 
     def __repr__(self) -> str:
         return stringify_call(
@@ -628,23 +680,40 @@ class Result:
             return 'fail'
         assert False, 'Could not determine result code'
 
+    def _invalid_mask(self) -> pd.Series:
+        """Return boolean mask where :attr:`valid` is explicitly False."""
+        return self.valid.eq(False).fillna(False)
+
+    def _invalid_index(self) -> List[Hashable]:
+        """Return index labels where :attr:`valid` is explicitly False."""
+        return list(self.valid[self._invalid_mask()].index)
+
     @property
-    def message(self) -> Optional[str]:
+    def message(self) -> Optional[Union[str, List[Optional[str]]]]:
         """
         Human-readable message describing the problem (if any).
 
         The content depends on the :attr:`code`:
         - skip and missing: Which required data were missing.
         - error: The message of the error raised by :attr:`check`.`fn`.
-        - fail: :attr:`check`.`message`, formatted based on :attr:`check`.`params`.
+        - fail: Custom message(s) returned by :attr:`check`.`fn`, or
+          :attr:`check`.`message`, formatted based on :attr:`check`.`params`.
         """
         code = self.code
-        if code == 'fail' and self.check.message is not None:
-            try:
-                return eval(f"f'{self.check.message}'", None, self.check.params)
-            except SyntaxError:
-                # In case unescaped single quotes are present in message template
-                return eval(f'f"{self.check.message}"', None, self.check.params)
+        if code == 'fail':
+            if self._message is not None:
+                if isinstance(self._message, str):
+                    return self._message
+                if isinstance(self._message, pd.Series) and isinstance(
+                    self.valid, pd.Series
+                ):
+                    return list(self._message.iloc[self._invalid_mask().to_numpy()])
+            if self.check.message is not None:
+                try:
+                    return eval(f"f'{self.check.message}'", None, self.check.params)
+                except SyntaxError:
+                    # In case unescaped single quotes are present in message template
+                    return eval(f'f"{self.check.message}"', None, self.check.params)
         if code == 'error':
             return str(self.error)
         if code == 'skip' and self.missing:
@@ -661,7 +730,7 @@ class Result:
     def table(self) -> Optional[Union[Hashable, List[Hashable]]]:
         """Names of the invalid tables."""
         return (
-            (self.axis == 'table' and list(self.valid[~self.valid].index))
+            (self.axis == 'table' and self._invalid_index())
             or (isinstance(self.target, (Table, Column)) and self.target.table)
             or None
         )
@@ -670,7 +739,7 @@ class Result:
     def column(self) -> Optional[Union[Hashable, List[Hashable]]]:
         """Names of the invalid columns."""
         return (
-            (self.axis == 'column' and list(self.valid[~self.valid].index))
+            (self.axis == 'column' and self._invalid_index())
             or (isinstance(self.target, Column) and self.target.column)
             or None
         )
@@ -678,16 +747,17 @@ class Result:
     @property
     def row(self) -> Optional[List[Hashable]]:
         """Name of invalid rows."""
-        return (self.axis == 'row' and list(self.valid[~self.valid].index)) or None
+        return (self.axis == 'row' and self._invalid_index()) or None
 
     @property
     def value(self) -> Optional[List[Hashable]]:
         """Invalid values."""
-        return (
-            self.axis == 'row'
-            and isinstance(self.target, Column)
-            and list(self.input[self.valid[~self.valid].index])
-        ) or None
+        if not (self.axis == 'row' and isinstance(self.target, Column)):
+            return None
+        mask = self._invalid_mask()
+        if self.input.index.equals(self.valid.index):
+            return list(self.input.iloc[mask.to_numpy()])
+        return list(self.input[self._invalid_index()])
 
     def _to_dict(self) -> dict:
         """Get a dictionary representation of the result."""
